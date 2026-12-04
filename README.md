@@ -112,6 +112,19 @@ Each run writes `reports/s3-export-check-<YYYYMMDD-HHMMSS>.csv` and logs one lin
 
 The exit code is 0 when everything was checked, 1 if a path or a tool failed (the error is in that row's `notes`), and 2 if no S3 path was given.
 
+## Big buckets
+
+The checker first lists every file under the path. It lists folders in parallel (32 requests at a time), so a bucket with folders lists about 5 to 10 times faster than one page of 1,000 files at a time (measured with 50 ms per S3 request; a bucket with no folders at all can't be split). While it lists, it logs its progress every 100,000 files, and at least once a minute:
+
+```
+12:02:08 listing s3://datalicensing/
+12:03:10   listed 2,400,000 objects so far (38,700 per second, 1m 02s)
+```
+
+If those lines stop coming, the listing is stuck (check the network and the AWS credentials).
+
+The whole list is kept in memory, about 350 bytes per file, so 10 million files need about 3.5 GB of RAM. For a bucket that holds many clients, check one client's folder at a time (`s3://datalicensing/<client>/`): it is faster, and the report is per client.
+
 ## AWS permissions
 
 The credentials need `s3:ListBucket` on the bucket and `s3:GetObject` on the export folders:
