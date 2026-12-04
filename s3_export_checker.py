@@ -26,7 +26,8 @@ import re
 import sys
 import tarfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,6 +38,9 @@ TOOLS = ("frejun", "hubspot", "jira", "slack", "razorpay", "github")
 UNITS = {"frejun": "calls", "hubspot": "CRM records", "jira": "tickets",
          "slack": "messages", "razorpay": "records", "github": "repos", "other": "", "total": ""}
 DOWNLOAD_THREADS = 16
+LIST_THREADS = 32               # parallel S3 list requests
+LIST_PROGRESS_EVERY = 100_000   # log listing progress every this many objects...
+LIST_PROGRESS_SECONDS = 60      # ...or at least this often
 CSV_COLUMNS = ["tool", "s3_uri", "start_date", "end_date", "files", "total_size",
                "total_bytes", "records", "record_unit", "dates_from", "notes", "checked_at"]
 
@@ -106,7 +110,7 @@ class Location:
         self.uri = uri
         self.bucket, self.prefix, region = parse_s3_uri(uri)
         cfg = Config(retries={"max_attempts": 8, "mode": "adaptive"},
-                     max_pool_connections=DOWNLOAD_THREADS + 4)
+                     max_pool_connections=max(DOWNLOAD_THREADS, LIST_THREADS) + 4)
         endpoint = os.environ.get("S3_ENDPOINT_URL") or None
         kwargs = {"config": cfg, "endpoint_url": endpoint}
         region = region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
@@ -115,20 +119,108 @@ class Location:
         self.s3 = boto3.client("s3", **kwargs)
 
     def list(self):
+        """Every object under the path, sorted by key.
+
+        Listing a big bucket one page (1,000 keys) at a time can take hours, so
+        it is split into parts listed in parallel. While fewer parts are waiting
+        than there are threads, a folder is listed one level deep
+        (Delimiter="/") and its sub-folders become new parts. When a folder has
+        more sub-folders than that, neighbouring sub-folders are grouped and each
+        group is listed as one key range, so small folders don't cost one
+        request each."""
         pfx = f"{self.prefix}/" if self.prefix else ""
-        out = []
-        for page in self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=pfx):
-            for o in page.get("Contents", []):
-                if o["Key"].endswith("/") and o["Size"] == 0:
-                    continue        # folder placeholder made by the console
-                out.append(Obj(o["Key"], o["Key"][len(pfx):], o["Size"], o["LastModified"]))
+        progress = ListProgress()
+        out, running = [], set()
+        with ThreadPoolExecutor(LIST_THREADS) as pool:
+            def submit(prefix, first=None, stop=None):
+                split = first is None and len(running) < LIST_THREADS
+                running.add(pool.submit(self._list_part, prefix, pfx, progress, split, first, stop))
+
+            submit(pfx)
+            while running:
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    running.discard(fut)
+                    parent, objs, subs = fut.result()
+                    out.extend(objs)
+                    groups = max(LIST_THREADS * 2 - len(running), LIST_THREADS)
+                    if len(subs) <= groups:
+                        for sub in subs:
+                            submit(sub)
+                        continue
+                    size = -(-len(subs) // groups)
+                    for i in range(0, len(subs), size):
+                        nxt = subs[i + size] if i + size < len(subs) else None
+                        submit(parent, subs[i], nxt)
+        out.sort(key=lambda o: o.key)
+        progress.done(len(out))
         return out
+
+    def _list_part(self, prefix, root, progress, split, first=None, stop=None):
+        """List one part of the path. Returns (prefix, objects, sub-folders).
+
+        split: list only the objects directly in prefix and return its
+        sub-folders. first/stop: list only the sub-folders of prefix from
+        first up to (not including) stop, in full."""
+        kwargs = {"Bucket": self.bucket, "Prefix": prefix}
+        if split:
+            kwargs["Delimiter"] = "/"
+        if first:
+            kwargs["StartAfter"] = first[:-1]       # sorts just before first
+        objs, subs = [], []
+        for page in self.s3.get_paginator("list_objects_v2").paginate(**kwargs):
+            kept = 0
+            for o in page.get("Contents", []):
+                key = o["Key"]
+                if stop and key >= stop:
+                    progress.add(kept)
+                    return prefix, objs, subs
+                if first and (key < first or "/" not in key[len(prefix):]):
+                    continue        # a file directly in prefix: its parent listing has it
+                if key.endswith("/") and o["Size"] == 0:
+                    continue        # folder placeholder made by the console
+                objs.append(Obj(key, key[len(root):], o["Size"], o["LastModified"]))
+                kept += 1
+            subs.extend(p["Prefix"] for p in page.get("CommonPrefixes", []))
+            progress.add(kept)
+        return prefix, objs, subs
 
     def read(self, key):
         return self.s3.get_object(Bucket=self.bucket, Key=key)["Body"].read()
 
     def stream(self, key):
         return self.s3.get_object(Bucket=self.bucket, Key=key)["Body"]
+
+
+class ListProgress:
+    """Logs how many objects have been listed, so a long listing shows it is moving."""
+
+    def __init__(self):
+        self.count, self.next = 0, LIST_PROGRESS_EVERY
+        self.start = self.last = time.monotonic()
+        self.lock = threading.Lock()
+
+    def add(self, n):
+        with self.lock:
+            self.count += n
+            now = time.monotonic()
+            if self.count < self.next and now - self.last < LIST_PROGRESS_SECONDS:
+                return
+            self.next = (self.count // LIST_PROGRESS_EVERY + 1) * LIST_PROGRESS_EVERY
+            self.last = now
+            count, secs = self.count, now - self.start
+        log.info("  listed %s objects so far (%s per second, %s)", f"{count:,}",
+                 f"{count / max(secs, 0.001):,.0f}", elapsed(secs))
+
+    def done(self, kept):
+        log.info("  listing done: %s objects in %s", f"{kept:,}",
+                 elapsed(time.monotonic() - self.start))
+
+
+def elapsed(secs):
+    m, s = divmod(int(secs), 60)
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s"
 
 
 def parallel(fn, items):
