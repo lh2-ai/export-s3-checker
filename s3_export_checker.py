@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""Check what each exporter put in S3 and write one CSV row per tool:
+"""Check what the exporters put in an S3 path and write one CSV row per tool:
 start date, end date (dd/mm/yy), number of files, total size, and the number
 of records in the tool's own unit (calls, tickets, messages, repos...).
 
-Supported tools and the exporter that writes them:
-  frejun    lh2-ai/FreJun-data-exporter   unit: calls
-  hubspot   lh2-ai/hubspot-export         unit: CRM records
-  jira      lh2-ai/jira-exporter          unit: tickets
-  slack     lh2-ai/slack-exporter         unit: messages
-  razorpay  lh2-ai/razorpay-exporter      unit: records (payments, orders, ...)
-  github    data847/migration-downloader  unit: repos
-
-Give each tool's S3 location as <TOOL>_S3_URI (environment or .env), or on the
-command line as tool=s3://... . Tools without a location are skipped.
+Give one S3 path (bucket or bucket/folder). Each tool's export is found inside
+it by the layout its exporter writes, at any depth:
+  frejun    lh2-ai/FreJun-data-exporter   .../raw/calls/<YYYY-MM>/page-NNNN.json      unit: calls
+  hubspot   lh2-ai/hubspot-export         .../<RUN_ID>/_state/<step>.json              unit: CRM records
+  jira      lh2-ai/jira-exporter          .../<host>/issues/<PROJECT>/<KEY>.json       unit: tickets
+  slack     lh2-ai/slack-exporter         .../channels.json + users.json               unit: messages
+  razorpay  lh2-ai/razorpay-exporter      .../<key id>/<entity>/<YYYY-MM>.jsonl        unit: records
+  github    data847/migration-downloader  .../<run>/manifest.json + archives           unit: repos
 
 Usage:
-  python s3_export_checker.py                       # locations from env / .env
-  python s3_export_checker.py jira=s3://bucket/jira-exports slack=s3://bucket/slack
+  python s3_export_checker.py s3://bucket/client-folder
+  S3_URI=s3://bucket/client-folder python s3_export_checker.py     # or S3_URI in .env
 """
 import csv
 import gzip
@@ -37,7 +35,7 @@ from botocore.config import Config
 
 TOOLS = ("frejun", "hubspot", "jira", "slack", "razorpay", "github")
 UNITS = {"frejun": "calls", "hubspot": "CRM records", "jira": "tickets",
-         "slack": "messages", "razorpay": "records", "github": "repos"}
+         "slack": "messages", "razorpay": "records", "github": "repos", "other": "", "total": ""}
 DOWNLOAD_THREADS = 16
 CSV_COLUMNS = ["tool", "s3_uri", "start_date", "end_date", "files", "total_size",
                "total_bytes", "records", "record_unit", "dates_from", "notes", "checked_at"]
@@ -65,21 +63,10 @@ def load_dotenv(path):
 
 
 def locations(argv):
-    """[(tool, uri)] from the command line, else from <TOOL>_S3_URI."""
-    out = []
-    for a in argv:
-        tool, sep, uri = a.partition("=")
-        tool = tool.strip().lower()
-        if not sep or tool not in TOOLS or not uri.strip():
-            raise SystemExit(f"bad argument {a!r}: expected tool=s3://... with tool one of {', '.join(TOOLS)}")
-        out.append((tool, uri.strip()))
-    if out:
-        return out
-    for tool in TOOLS:
-        for uri in os.environ.get(f"{tool.upper()}_S3_URI", "").split(","):
-            if uri.strip():
-                out.append((tool, uri.strip()))
-    return out
+    """S3 paths to check: the command-line arguments, else S3_URI (comma-separated)."""
+    if argv:
+        return [a.strip() for a in argv if a.strip()]
+    return [u.strip() for u in os.environ.get("S3_URI", "").split(",") if u.strip()]
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +292,7 @@ def check_frejun(loc, objs, r):
 # Every RUN_ID is a full snapshot, so only the newest run is counted.
 # ---------------------------------------------------------------------------
 def check_hubspot(loc, objs, r):
-    if any(o.rel == "_manifest.json" or o.rel.startswith("crm/objects/") for o in objs):
+    if any(o.rel.startswith(("_state/", "crm/objects/")) or o.rel == "_manifest.json" for o in objs):
         runs = {"": objs}
     else:
         objs, _ = scope(objs, "hubspot", "__none__")
@@ -315,16 +302,18 @@ def check_hubspot(loc, objs, r):
             if rest:
                 runs.setdefault(run, []).append(o)
         runs = {k: v for k, v in runs.items()
-                if any(o.rel.endswith("/_manifest.json") or "/crm/" in o.rel for o in v)}
+                if any(o.rel.endswith("/_manifest.json") or "/_state/" in o.rel or "/crm/" in o.rel for o in v)}
     if not runs:
         r.files, r.bytes = files_and_bytes(objs)
-        r.notes.append("no HubSpot run folder (with _manifest.json or crm/) found")
+        r.notes.append("no HubSpot run folder (with _state/ or crm/) found")
         return
     latest = max(runs, key=lambda k: (max(o.modified for o in runs[k]), k))
     run_objs = runs[latest]
     r.files, r.bytes = files_and_bytes(run_objs)
     if latest:
         r.notes.append(f"run {latest}")
+    if not any(o.rel == f"{latest}/_manifest.json" or o.rel == "_manifest.json" for o in run_objs):
+        r.notes.append("run has no _manifest.json yet: still running or stopped early")
     older = [k for k in runs if k != latest]
     if older:
         f, b = files_and_bytes([o for k in older for o in runs[k]])
@@ -389,7 +378,10 @@ def check_jira(loc, objs, r):
         r.records = len(files)
         r.dates_from = "created date of every ticket (ticket files; issues.csv not found)"
         sites = sorted({re.sub(r"/?issues/[^/]+/[^/]+\.json$", "", o.rel) or "(root)" for o in files})
-    r.notes.append(f"sites: {', '.join(sites)}" if sites else "no Jira tickets found")
+    if not sites:
+        r.notes.append("no Jira tickets found")
+    elif sites != ["(root)"]:
+        r.notes.append(f"sites: {', '.join(sites)}")
 
 
 # ---------------------------------------------------------------------------
@@ -492,8 +484,10 @@ def check_razorpay(loc, objs, r):
         every = [o for files in groups.values() for _, o in files]
         r.records = sum(parallel(lambda o: sum(1 for _ in lines(o)), every))
         r.notes.append("records counted from the .jsonl files")
-    r.notes.append(f"accounts: {', '.join(a or '(root)' for a in accounts)}" if accounts
-                   else "no <entity>/YYYY-MM.jsonl files found")
+    if not accounts:
+        r.notes.append("no <entity>/YYYY-MM.jsonl files found")
+    elif accounts != [""]:
+        r.notes.append(f"accounts: {', '.join(a or '(root)' for a in accounts)}")
 
 
 # ---------------------------------------------------------------------------
@@ -578,15 +572,109 @@ CHECKS = {"frejun": check_frejun, "hubspot": check_hubspot, "jira": check_jira,
 
 
 # ---------------------------------------------------------------------------
+# Finding each tool's export inside the S3 path
+# ---------------------------------------------------------------------------
+RAZORPAY_ENTITIES = (
+    "payments|orders|refunds|settlements|instant_settlements|transfers|disputes|customers|invoices|"
+    "payment_links|items|plans|subscriptions|addons|virtual_accounts|qr_codes|x_contacts|"
+    "x_fund_accounts|x_payout_links|x_payouts|x_transactions|settlement_recon")
+DETECT = [
+    # (tool, regex on the object path; group 1 = the export's root folder)
+    ("frejun", re.compile(r"^(.*?)raw/calls/\d{4}-\d{2}/(?:page-\d+|_DONE)\.json$")),
+    ("jira", re.compile(r"^(.*?)issues/[A-Z][A-Z0-9_]*/[A-Z][A-Z0-9_]*-\d+\.json$")),
+    ("razorpay", re.compile(rf"^((?:.*/)?)(?:{RAZORPAY_ENTITIES})/(?:\d{{4}}-\d{{2}}|all)\.jsonl$")),
+]
+
+
+def detect(objs):
+    """{tool: {root: [claimed folder prefixes]}} for every export found.
+    Paths are relative to the S3 path given; "" is the S3 path itself."""
+    keys = {o.rel for o in objs}
+    dirs = set()
+    for k in keys:
+        i = k.rfind("/")
+        while i >= 0 and k[:i + 1] not in dirs:
+            dirs.add(k[:i + 1])
+            i = k.rfind("/", 0, i)
+    found = {t: {} for t in TOOLS}
+
+    def claim(tool, root, *prefixes):
+        found[tool].setdefault(root, set()).update(prefixes or (root,))
+
+    for k in keys:
+        for tool, rx in DETECT:
+            m = rx.match(k)
+            if m:
+                claim(tool, m.group(1))
+        # hubspot: <folder>/<RUN_ID>/_state/<step>.json (written from the first step;
+        # _manifest.json only appears when a run ends)
+        m = re.match(r"^(.*/)?([^/]+/)_state/[^/]+\.json$", k) or re.match(r"^()()_state/[^/]+\.json$", k)
+        if m:
+            claim("hubspot", m.group(1) or "", (m.group(1) or "") + m.group(2))
+        # slack: channels.json and users.json at the export's top
+        if k == "channels.json" or k.endswith("/channels.json"):
+            root = k[:-len("channels.json")]
+            if root + "users.json" in keys:
+                claim("slack", root)
+        # migration-downloader: <folder>/<run>/manifest.json next to archives or check-report.json
+        m = re.match(r"^(.*/)?([^/]+/)manifest\.json$", k) or re.match(r"^()()manifest\.json$", k)
+        if m:
+            run = (m.group(1) or "") + m.group(2)
+            if run + "check-report.json" in keys or any(
+                    x.startswith(run) and x.endswith(".tar.gz") and "/" not in x[len(run):] for x in keys):
+                root = m.group(1) or ""
+                if root.endswith("migration-downloader/") or not m.group(2):
+                    claim("github", root)
+                else:
+                    claim("github", root, run, root + ".jobs/", root + ".profiler-uploads/")
+    return {t: {r: sorted(p) for r, p in roots.items()} for t, roots in found.items() if roots}
+
+
+def assign(objs, found):
+    """Give every object to the tool whose claimed folder is the longest match."""
+    claims = sorted(((p, t, r) for t, roots in found.items() for r, ps in roots.items() for p in ps),
+                    key=lambda c: -len(c[0]))
+    owned, other = {}, []
+    for o in objs:
+        for p, t, r in claims:
+            if o.rel.startswith(p):
+                owned.setdefault((t, r), []).append(Obj(o.key, o.rel[len(r):], o.size, o.modified))
+                break
+        else:
+            other.append(o)
+    return owned, other
+
+
+def join_uri(uri, rel):
+    return uri.rstrip("/") + "/" + rel if rel else uri
+
+
+def check_tool(loc, uri, tool, roots, owned):
+    total = Result(tool, " | ".join(join_uri(uri, r) for r in roots))
+    total.records = None
+    for root in roots:
+        part = Result(tool, join_uri(uri, root))
+        CHECKS[tool](loc, owned.get((tool, root), []), part)
+        total.files += part.files
+        total.bytes += part.bytes
+        if part.records is not None:
+            total.records = (total.records or 0) + part.records
+        total.range.add(part.range.lo, part.range.hi)
+        total.dates_from = part.dates_from
+        label = root.rstrip("/").rsplit("/", 1)[-1] if root and len(roots) > 1 else ""
+        total.notes += [f"{label}: {n}" if label else n for n in part.notes]
+    return total
+
+
+# ---------------------------------------------------------------------------
 def main(argv):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     for noisy in ("botocore", "boto3", "urllib3"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     load_dotenv(".env")
-    locs = locations(argv)
-    if not locs:
-        log.error("no S3 locations: set e.g. JIRA_S3_URI=s3://bucket/jira-exports in .env, "
-                  "or pass jira=s3://... on the command line")
+    uris = locations(argv)
+    if not uris:
+        log.error("no S3 path: set S3_URI=s3://bucket/folder in .env, or pass it as an argument")
         return 2
     now = datetime.now(timezone.utc)
     checked_at = now.strftime("%Y-%m-%d %H:%M UTC")
@@ -595,27 +683,55 @@ def main(argv):
     out = out_dir / f"s3-export-check-{now:%Y%m%d-%H%M%S}.csv"
 
     rows, failed = [], 0
-    for tool, uri in locs:
-        r = Result(tool, uri)
-        log.info("[%s] listing %s", tool, uri)
+
+    def add(r):
+        row = r.row(checked_at)
+        rows.append(row)
+        log.info("[%s] %s to %s | %s files | %s | %s %s", r.tool, row["start_date"] or "-",
+                 row["end_date"] or "-", f"{row['files']:,}", row["total_size"],
+                 f"{row['records']:,}" if row["records"] != "" else "-", row["record_unit"])
+
+    for uri in uris:
+        log.info("listing %s", uri)
         try:
             loc = Location(uri)
             objs = loc.list()
-            if not objs:
-                r.notes.append("nothing found at this location")
-            else:
-                log.info("[%s] %d objects; reading dates and counts", tool, len(objs))
-                CHECKS[tool](loc, objs, r)
-        except Exception as e:      # one bad location must not stop the others
+        except Exception as e:
             failed += 1
-            r.error = True
+            r = Result("total", uri)
             r.notes.append(f"ERROR {type(e).__name__}: {e}")
-            log.error("[%s] failed: %s: %s", tool, type(e).__name__, e)
-        row = r.row(checked_at)
-        rows.append(row)
-        log.info("[%s] %s to %s | %s files | %s | %s %s", tool, row["start_date"] or "-",
-                 row["end_date"] or "-", f"{row['files']:,}", row["total_size"],
-                 f"{row['records']:,}" if row["records"] != "" else "-", row["record_unit"])
+            log.error("could not list %s: %s: %s", uri, type(e).__name__, e)
+            add(r)
+            continue
+        found = detect(objs)
+        owned, other = assign(objs, found)
+        log.info("%d objects; found: %s", len(objs),
+                 ", ".join(f"{t} ({len(r)})" for t, r in found.items()) or "nothing")
+        for tool in TOOLS:
+            if tool not in found:
+                r = Result(tool, uri)
+                r.notes.append("no export found in this path")
+                add(r)
+                continue
+            try:
+                r = check_tool(loc, uri, tool, sorted(found[tool]), owned)
+            except Exception as e:      # one bad export must not stop the others
+                failed += 1
+                r = Result(tool, " | ".join(join_uri(uri, x) for x in sorted(found[tool])))
+                r.notes.append(f"ERROR {type(e).__name__}: {e}")
+                log.error("[%s] failed: %s: %s", tool, type(e).__name__, e)
+            add(r)
+        if other:
+            r = Result("other", uri)
+            r.files, r.bytes = files_and_bytes(other)
+            tops = sorted({o.rel.split("/", 1)[0] + ("/" if "/" in o.rel else "") for o in other})
+            r.notes.append("files not from any known exporter: " + ", ".join(tops[:15])
+                           + (" ..." if len(tops) > 15 else ""))
+            add(r)
+        r = Result("total", uri)
+        r.files, r.bytes = files_and_bytes(objs)
+        r.notes.append("everything under this path")
+        add(r)
 
     with out.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
